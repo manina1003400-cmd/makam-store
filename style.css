@@ -256,6 +256,43 @@ header {
   z-index: 2;
 }
 
+.out-of-stock-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  background: linear-gradient(135deg, #475569, #1e293b);
+  color: white;
+  font-size: 10.5px;
+  font-weight: 900;
+  padding: 3px 8px;
+  border-radius: 8px;
+  z-index: 3;
+}
+
+.unavailable-note {
+  width: 100%;
+  text-align: center;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 12px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  font-size: 12.5px;
+  font-weight: 900;
+}
+
+.cart-unavailable {
+  display: inline-block;
+  background: #fee2e2;
+  color: #b91c1c;
+  font-size: 10px;
+  font-weight: 900;
+  padding: 1px 6px;
+  border-radius: 8px;
+  margin-right: 4px;
+}
+
 .product-info { padding: 11px; display: flex; flex-direction: column; flex-grow: 1; }
 
 .product-rating {
@@ -300,6 +337,7 @@ header {
   font-weight: 800;
   cursor: pointer;
 }
+.add-btn:disabled { opacity: .65; cursor: not-allowed; background: #64748b; }
 .quick-cart-btn {
   padding: 9px 10px;
   background: var(--primary-soft);
@@ -657,3 +695,14 @@ a.nav-item { text-decoration:none; display:block; }
 .order-sum > div { display:flex; justify-content:space-between; padding:4px 0; color:var(--text-muted); font-weight:700; }
 .order-sum .order-total { display:flex; justify-content:space-between; color:#2563eb; font-size:15px; font-weight:900; border-top:2px dashed var(--border); margin-top:6px; padding-top:8px; }
 .order-pay { margin-top:10px; text-align:center; font-size:12px; font-weight:800; color:var(--text-muted); }
+
+/* ===== الفيديو: متناسق ومريح ===== */
+.video-live-badge { font-size: 11px; padding: 4px 10px; }
+.thumb-strip { display:flex; gap:8px; overflow-x:auto; justify-content:center; padding:4px 0; }
+.video-thumb { position:relative; width:52px; height:52px; border-radius:10px; overflow:hidden; cursor:pointer; flex-shrink:0; border:2px solid var(--border); background:#000; }
+.video-thumb img { width:100%; height:100%; object-fit:cover; opacity:.65; display:block; }
+.video-thumb span { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:#fff; font-size:20px; text-shadow:0 1px 6px rgba(0,0,0,.7); }
+.video-thumb.active { border-color:#2563eb; }
+
+.chat-bubble.ai{flex-direction:column;align-items:flex-start;gap:4px;border-color:#34d399}
+.ai-tag{font-size:10px;opacity:.65;font-weight:700}

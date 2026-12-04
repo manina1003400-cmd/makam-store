@@ -35,11 +35,13 @@ const STORE_CONFIG = {
 
 
 const { initializeApp } = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js");
-const { getFirestore, collection, doc, getDocs, addDoc, updateDoc, deleteDoc, onSnapshot, query, orderBy, serverTimestamp, where, setDoc } = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js");
-const { getAuth, signInAnonymously, signInWithEmailAndPassword, signOut } = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js");
+const { getFirestore, collection, doc, getDocs, addDoc, updateDoc, deleteDoc, onSnapshot, query, orderBy, serverTimestamp, where, setDoc, arrayUnion, runTransaction } = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js");
+const { getAuth, signInAnonymously, signInWithEmailAndPassword, signOut, setPersistence, browserLocalPersistence } = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js");
 
 const app = initializeApp(STORE_CONFIG.firebase);
-const db = getFirestore(app);
+let db = getFirestore(app);
+const customerDb = db;
+let adminAuth = null, adminDb = null;
 const auth = getAuth(app);
 
 let products = [];
@@ -52,6 +54,10 @@ let settings = {
   blockedWilayas: STORE_CONFIG.defaultBlockedWilayas,
   categories: [...STORE_CONFIG.defaultCategories],
   autoReplyEnabled: false,
+  aiEnabled: false,
+  aiEndpoint: 'https://makam-ai.manina1003400.workers.dev',
+  aiToken: '',
+  aiNotes: '',
   autoReplyText: 'أعتذر منك، المدير مشغول حالياً وسأرد عليك في أقرب وقت.'
 };
 let cart = JSON.parse(localStorage.getItem('fb_cart') || '[]');
@@ -59,6 +65,7 @@ let currentCategory = 'all';
 let searchQuery = '';
 let isLoggedIn = false;
 let currentProductId = null;
+let currentVideoInfo = null;
 let isBlockedRegion = false;
 let deepLinkHandled = false;
 
@@ -194,6 +201,12 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+function isProductAvailable(p) {
+  if (!p) return false;
+  if (p.available === false) return false;
+  return String(p.available).toLowerCase() !== 'false';
+}
+
 function initTheme() {
   const saved = localStorage.getItem('makam_theme');
   if (saved === 'dark') {
@@ -209,59 +222,84 @@ function toggleTheme() {
   document.getElementById('themeToggleBtn').textContent = isDark ? '☀️' : '🌙';
 }
 
+// أسماء الولايات بالحروف اللاتينية (كما يعطيها موقع ipapi) حسب رقمها
+const WILAYA_LATIN = ['', 'adrar', 'chlef', 'laghouat', 'oum el bouaghi', 'batna', 'bejaia', 'biskra', 'bechar', 'blida', 'bouira',
+  'tamanrasset', 'tebessa', 'tlemcen', 'tiaret', 'tizi ouzou', 'alger', 'djelfa', 'jijel', 'setif', 'saida',
+  'skikda', 'sidi bel abbes', 'annaba', 'guelma', 'constantine', 'medea', 'mostaganem', 'msila', 'mascara', 'ouargla',
+  'oran', 'el bayadh', 'illizi', 'bordj bou arreridj', 'boumerdes', 'el tarf', 'tindouf', 'tissemsilt', 'el oued', 'khenchela',
+  'souk ahras', 'tipaza', 'mila', 'ain defla', 'naama', 'ain temouchent', 'ghardaia', 'relizane', 'el mghair', 'el meniaa',
+  'ouled djellal', 'bordj badji mokhtar', 'beni abbes', 'timimoun', 'touggourt', 'djanet', 'in salah', 'in guezzam'];
+
+function plainText(t) {
+  return String(t || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[-'’_]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function blockedCodes() {
+  return String(settings.blockedWilayas || '').split(',').map(c => Number(String(c).trim())).filter(n => n >= 1 && n <= 58);
+}
+function blockedNames() {
+  // أسماء الولايات الممنوعة بالعربية واللاتينية، من قائمة "الولايات الممنوعة" في الإعدادات
+  const codes = blockedCodes(), out = [];
+  Object.keys(wilayasShipping).forEach(k => { const n = Number(k.split(' - ')[0]); if (codes.includes(n)) out.push(k.split(' - ')[1]); });
+  codes.forEach(n => out.push(WILAYA_LATIN[n]));
+  return out.filter(Boolean);
+}
+
+// تحديد منطقة الزائر من عنوان الإنترنت (مرة في كل جلسة)، ثم مقارنتها بالولايات الممنوعة في الإعدادات
 async function checkVisitorRegion() {
-  if (sessionStorage.getItem('makam_region_checked') === '1' && localStorage.getItem('makam_region_flag') !== '1') return;
-  if (localStorage.getItem('makam_region_flag') === '1') {
-    isBlockedRegion = true;
-    return;
+  // هاتف المدير (دخل لوحة التحكم مرة واحدة على الأقل) يرى المتجر دائمًا عاديًا
+  if (localStorage.getItem('makam_owner') === '1') { isBlockedRegion = false; return; }
+  let region = sessionStorage.getItem('makam_region');
+  if (region === null) {
+    region = '';
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch('https://ipapi.co/json/', { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) { const data = await res.json(); region = (data.region || '') + ' ' + (data.city || ''); }
+    } catch (e) {}
+    sessionStorage.setItem('makam_region', region);
   }
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    const res = await fetch('https://ipapi.co/json/', { signal: controller.signal });
-    clearTimeout(timer);
-    if (!res.ok) return;
-    const data = await res.json();
-    sessionStorage.setItem('makam_region_checked', '1');
-    const regionStr = ((data.region || '') + ' ' + (data.city || '')).toLowerCase();
-    if (regionStr.includes('khenchela') || regionStr.includes('خنشلة')) {
-      isBlockedRegion = true;
-      localStorage.setItem('makam_region_flag', '1');
-    }
-  } catch (e) {}
+  const r = plainText(region);
+  const ipBlocked = !!r && blockedNames().some(n => n && r.includes(plainText(n)));
+  // من حُظر مرة يبقى محظورًا ما دامت ولايته في القائمة (حتى لو تغيّر عنوان الإنترنت)
+  if (ipBlocked) localStorage.setItem('makam_region_flag', region);
+  const saved = localStorage.getItem('makam_region_flag');
+  const savedBlocked = !!saved && saved !== '1' && blockedNames().some(n => n && plainText(saved).includes(plainText(n)));
+  const oldFlag = saved === '1' && blockedCodes().includes(40);   // علامة النسخ القديمة كانت تعني خنشلة
+  isBlockedRegion = ipBlocked || savedBlocked || oldFlag;
 }
 
 function isWilayaBlocked(wilayaStr) {
   if (isBlockedRegion) return true;
   if (!wilayaStr) return false;
-  const blockedList = (settings.blockedWilayas || '40').split(',').map(s => s.trim()).filter(Boolean);
-  return blockedList.some(code => {
-    const normalizedCode = code.replace(/^0+/, '');
-    return wilayaStr.startsWith(code + ' ') ||
-           (normalizedCode && wilayaStr.startsWith(normalizedCode + ' ')) ||
-           wilayaStr.includes('خنشلة');
-  });
+  const n = Number(String(wilayaStr).split(' - ')[0]);
+  return blockedCodes().includes(n) || blockedNames().some(name => String(wilayaStr).includes(name));
 }
 
-let myClientId = localStorage.getItem('chat_client_id');
-if (!myClientId) {
-  myClientId = 'client_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now();
+// رقم محادثة الزبون = هويته المجهولة في Firebase.
+// المدير يدخل بنسخة Firebase منفصلة (انظر doLogin)، فلا تتغيّر هوية الزبون في هذا الهاتف،
+// وتبقى رسائله وتصله ردود المدير دائمًا في نفس المحادثة.
+let myClientId = localStorage.getItem('chat_client_id') || null;
+function ensureClientId() {
+  // رقم المحادثة = هوية الزبون في Firebase (لم تعد تتغيّر لأن المدير يدخل بحساب منفصل)
+  const u = auth.currentUser;
+  if (u && u.isAnonymous && u.uid) myClientId = u.uid;
+  if (!myClientId) myClientId = localStorage.getItem('chat_client_id');
+  if (!myClientId) {
+    myClientId = 'client_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now();
+  }
   localStorage.setItem('chat_client_id', myClientId);
+  return myClientId;
 }
 
 const startAnonymousAuth = async () => {
   try {
+    await setPersistence(auth, browserLocalPersistence);
     if (auth.authStateReady) await auth.authStateReady();
-    if (!auth.currentUser) {
-      const res = await signInAnonymously(auth);
-      if (res && res.user) {
-        myClientId = res.user.uid;
-        localStorage.setItem('chat_client_id', myClientId);
-      }
-    } else if (auth.currentUser.isAnonymous) {
-      myClientId = auth.currentUser.uid;
-    }
+    if (!auth.currentUser) await signInAnonymously(auth);
   } catch (e) { console.error(e); }
+  ensureClientId();
 };
 
 function parseVideoInfo(videoUrl) {
@@ -387,9 +425,13 @@ function applySettings() {
   document.getElementById('sPromoBanner').value = settings.promoBanner || '';
   document.getElementById('sCurrency').value = settings.currency;
   document.getElementById('sPhone').value = settings.phone;
-  document.getElementById('sBlockedWilayas').value = settings.blockedWilayas || '40';
+  document.getElementById('sBlockedWilayas').value = settings.blockedWilayas || '';
   document.getElementById('sAutoReplyEnabled').checked = settings.autoReplyEnabled || false;
   document.getElementById('sAutoReplyText').value = settings.autoReplyText || '';
+  document.getElementById('sAiEnabled').checked = settings.aiEnabled || false;
+  document.getElementById('sAiEndpoint').value = settings.aiEndpoint || '';
+  document.getElementById('sAiToken').value = settings.aiToken || '';
+  document.getElementById('sAiNotes').value = settings.aiNotes || '';
   renderCategoriesAdmin();
   fillCategorySelect();
 }
@@ -417,6 +459,7 @@ function renderProducts() {
   c.innerHTML = filtered.map((p, idx) => {
     const firstImg = p.img ? escapeHtml(p.img.split(',')[0].trim()) : 'https://via.placeholder.com/300x200?text=No+Image';
     const videoInfo = parseVideoInfo(p.video);
+    const available = isProductAvailable(p);
     let discountHtml = '';
     let oldPriceHtml = '';
     if (p.oldPrice && Number(p.oldPrice) > Number(p.price)) {
@@ -426,29 +469,22 @@ function renderProducts() {
     }
 
     let mediaCardHtml = '<img src="' + firstImg + '" class="product-img" loading="lazy" onerror="this.src=\'https://via.placeholder.com/300x200?text=No+Image\'">';
-    if (videoInfo) {
-      if (videoInfo.type === 'direct') {
-        mediaCardHtml = '<video src="' + escapeHtml(videoInfo.url) + '" poster="' + firstImg + '" autoplay muted loop playsinline class="product-bg-video"></video>' +
-          '<div class="video-live-badge"><span class="video-live-dot"></span> فيديو</div>';
-      } else if (videoInfo.type === 'youtube') {
-        mediaCardHtml = '<div style="position:relative; width:100%; height:100%; overflow:hidden; pointer-events:none;">' +
-          '<iframe src="' + escapeHtml(videoInfo.embedUrl) + '" style="position:absolute; top:50%; left:50%; width:177.77vh; height:100%; min-width:100%; min-height:56.25vw; transform:translate(-50%, -50%) scale(1.25); border:none;" allow="autoplay; encrypted-media" loading="lazy"></iframe>' +
-          '</div><div class="video-live-badge"><span class="video-live-dot"></span> فيديو</div>';
-      }
-    }
+    if (videoInfo) mediaCardHtml += '<div class="video-live-badge">▶ فيديو</div>';
 
-    const revCount = 14 + (idx * 7) % 38;
+    const actionsHtml = available
+      ? '<button type="button" class="add-btn" onclick="openProductModal(\'' + escapeHtml(p.id) + '\')">⚡ اطلب الآن</button>' +
+        '<button type="button" class="quick-cart-btn" onclick="quickAddCard(\'' + escapeHtml(p.id) + '\')" title="إضافة للسلة">🛒</button>'
+      : '<button type="button" class="add-btn" disabled>غير متوفر</button>';
+
     return '<div class="product-card">' +
+      (available ? '' : '<div class="out-of-stock-badge">غير متوفر</div>') +
       discountHtml +
       '<div class="product-media-box" onclick="openProductModal(\'' + escapeHtml(p.id) + '\')">' + mediaCardHtml + '</div>' +
       '<div class="product-info">' +
-        '<div class="product-rating"><span>★★★★★ (' + revCount + ')</span><span style="font-size:10px;">' + escapeHtml(p.category || '') + '</span></div>' +
+        '<div class="product-rating"><span style="font-size:10px;">' + escapeHtml(p.category || '') + '</span></div>' +
         '<div class="product-title" onclick="openProductModal(\'' + escapeHtml(p.id) + '\')">' + escapeHtml(p.title) + '</div>' +
         '<div class="price-container"><div class="product-price">' + Number(p.price).toLocaleString() + ' ' + escapeHtml(settings.currency) + '</div>' + oldPriceHtml + '</div>' +
-        '<div class="card-actions-row">' +
-          '<button type="button" class="add-btn" onclick="openProductModal(\'' + escapeHtml(p.id) + '\')">⚡ اطلب الآن</button>' +
-          '<button type="button" class="quick-cart-btn" onclick="quickAddCard(\'' + escapeHtml(p.id) + '\')" title="إضافة للسلة">🛒</button>' +
-        '</div>' +
+        '<div class="card-actions-row">' + actionsHtml + '</div>' +
       '</div>' +
     '</div>';
   }).join('');
@@ -457,6 +493,7 @@ function renderProducts() {
 function quickAddCard(id) {
   const p = products.find(x => x.id === id);
   if (!p) return;
+  if (!isProductAvailable(p)) { showToast('هذا المنتج غير متوفر حالياً'); return; }
   if ((p.sizes && p.sizes.trim()) || (p.colors && p.colors.trim())) {
     openProductModal(id);
     showToast('اختر الخيار المناسب أولاً');
@@ -487,6 +524,7 @@ function openProductModal(id) {
   if (!hasEl('productModal')) { location.href = 'product.html?product=' + encodeURIComponent(id); return; }
   const p = products.find(x => x.id === id);
   if (!p) return;
+  const available = isProductAvailable(p);
   currentProductId = id;
   selectedSize = null;
   selectedColor = null;
@@ -507,36 +545,24 @@ function openProductModal(id) {
   let mediaHtml = '<div id="modalDisplayBox" style="position: relative; width:100%; height:290px; margin-bottom:10px; border-radius:16px; overflow:hidden; background:var(--surface-2); border:1px solid var(--border); display:flex; justify-content:center; align-items:center;">' +
     '<img id="mainProductImg" src="' + mainSrc + '" style="width:100%; height:100%; object-fit:contain;">';
 
-  if (videoInfo) {
-    const vidSrc = escapeHtml(videoInfo.type === 'direct' ? videoInfo.url : videoInfo.embedUrl);
-    const videoContentHtml = videoInfo.type === 'direct'
-      ? '<video id="draggableVideoEl" src="' + escapeHtml(videoInfo.url) + '" autoplay muted loop playsinline style="width:100%; height:100%; object-fit:cover; pointer-events:none; background:#000;"></video>'
-      : '<iframe id="draggableVideoIframe" src="' + escapeHtml(videoInfo.embedUrl) + '" style="width:100%; height:100%; border:none; pointer-events:none;" allow="autoplay; encrypted-media"></iframe>';
-
-    mediaHtml += '<div id="draggableVideoBox" style="position: absolute; bottom: 10px; left: 10px; width: 215px; height: 138px; border-radius: 12px; overflow: hidden; border: 2px solid #ffffff; box-shadow: 0 8px 24px rgba(0,0,0,0.48); z-index: 20; cursor: grab; touch-action: none; background:#000;">' +
-      videoContentHtml +
-      '<div style="position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0,0,0,0.45) 0%, transparent 40%, transparent 60%, rgba(0,0,0,0.45) 100%); display: flex; justify-content: space-between; align-items: flex-start; padding: 6px; pointer-events: none;">' +
-        '<span style="background: rgba(0,0,0,0.72); color: #fff; font-size: 10px; font-weight: 800; padding: 2px 7px; border-radius: 7px;">✥ اسحب</span>' +
-        '<button type="button" onclick="event.stopPropagation(); openFullVideo(\'' + vidSrc.replace(/'/g, "\\'") + '\')" style="background: rgba(37,99,235,0.95); color: #fff; border: none; font-size: 14px; width: 28px; height: 28px; border-radius: 50%; display: flex; justify-content: center; align-items: center; cursor: pointer; pointer-events: auto;">⛶</button>' +
-      '</div>' +
-      '<button type="button" onclick="event.stopPropagation(); toggleProductVideo(this)" id="videoToggleBtn" style="position: absolute; bottom: 6px; right: 6px; background: rgba(0,0,0,0.78); color: #fff; border: none; font-size: 13px; width: 30px; height: 30px; border-radius: 50%; display: flex; justify-content: center; align-items: center; cursor: pointer; pointer-events: auto;">⏸</button>' +
-    '</div>';
-  }
-
   mediaHtml += '</div>';
 
-  if (imgs.length > 1) {
-    mediaHtml += '<div style="display:flex; gap:8px; overflow-x:auto; justify-content:center; padding:4px 0;">' +
-      imgs.map((src, idx) => {
-        const safeSrc = escapeHtml(src);
-        return '<img src="' + safeSrc + '" onclick="changeMainImage(\'' + safeSrc.replace(/'/g, "\\'") + '\', this)" class="modal-thumb" style="width:52px; height:52px; object-fit:cover; border-radius:10px; cursor:pointer; border: 2px solid ' + (idx === 0 ? '#2563eb' : 'var(--border)') + '; flex-shrink:0;">';
-      }).join('') + '</div>';
+  currentVideoInfo = videoInfo;
+  const thumbs = [];
+  if (videoInfo) {
+    thumbs.push('<div class="video-thumb" onclick="showProductVideo(this)"><img src="' + mainSrc + '" alt=""><span>▶</span></div>');
+  }
+  if (imgs.length > 1 || videoInfo) {
+    imgs.forEach((src, idx) => {
+      const safeSrc = escapeHtml(src);
+      thumbs.push('<img src="' + safeSrc + '" onclick="changeMainImage(\'' + safeSrc.replace(/'/g, "\\'") + '\', this)" class="modal-thumb" style="width:52px; height:52px; object-fit:cover; border-radius:10px; cursor:pointer; border: 2px solid ' + (idx === 0 ? '#2563eb' : 'var(--border)') + '; flex-shrink:0;">');
+    });
+    mediaHtml += '<div class="thumb-strip">' + thumbs.join('') + '</div>';
   }
 
-  gallery.innerHTML = mediaHtml;
-  if (videoInfo) setTimeout(() => makeElementDraggable(document.getElementById('draggableVideoBox')), 100);
+  gallery.innerHTML = (available ? '' : '<div class="unavailable-note">❌ غير متوفر حالياً — يمكنك الاستفسار عبر واتساب.</div>') + mediaHtml;
 
-  document.getElementById('pModalDesc').textContent = p.desc || 'منتج عالي الجودة متوفر مع التوصيل السريع والدفع عند الاستلام.';
+  document.getElementById('pModalDesc').textContent = (available ? '' : '❌ غير متوفر حالياً. ') + (p.desc || 'منتج عالي الجودة مع التوصيل السريع والدفع عند الاستلام.');
   document.getElementById('pModalPrice').textContent = currentActivePrice.toLocaleString() + ' ' + settings.currency;
 
   const oldPriceEl = document.getElementById('pModalOldPrice');
@@ -573,6 +599,11 @@ function openProductModal(id) {
   populateWilayaDropdown('exWilaya');
   updateExpressShipping();
 
+  const orderForm = document.querySelector('#productModal form');
+  if (orderForm) orderForm.querySelectorAll('input, select, button').forEach(el => { el.disabled = !available; });
+  const addCartBtn = document.querySelector('#productModal .secondary-cart-btn');
+  if (addCartBtn) addCartBtn.disabled = !available;
+
   const shareText = encodeURIComponent('مرحباً، أريد الاستفسار عن هذا المنتج: ' + p.title + ' - السعر: ' + currentActivePrice + ' ' + settings.currency + '\n' + getProductDirectUrl(p.id));
   document.getElementById('whatsappShareBtn').href = 'https://wa.me/' + settings.phone + '?text=' + shareText;
   document.getElementById('productModal').classList.add('show');
@@ -591,6 +622,7 @@ async function submitExpressOrder(e) {
   if (!currentProductId) return;
   const p = products.find(x => x.id === currentProductId);
   if (!p) return;
+  if (!isProductAvailable(p)) { showToast('هذا المنتج غير متوفر حالياً'); return; }
   if (p.sizes && p.sizes.trim() && !selectedSize) { showToast('يرجى اختيار المقاس أو الإصدار أولاً'); return; }
   if (p.colors && p.colors.trim() && !selectedColor) { showToast('يرجى اختيار اللون أو النوع أولاً'); return; }
 
@@ -602,7 +634,7 @@ async function submitExpressOrder(e) {
 
   const risk = evaluateOrderRisk({ phone, wilaya });
   if (!risk.validPhone) { showToast('رقم الهاتف يجب أن يبدأ بـ 05 أو 06 أو 07 (10 أرقام)'); return; }
-  if (risk.blocked) { closeProductModal(); showToast('تم تسجيل طلبك ✓'); return; }
+  if (risk.blocked) { showToast('التوصيل غير متوفر حاليًا لهذه المنطقة'); return; }
 
   const btn = document.getElementById('exOrderBtn');
   btn.disabled = true;
@@ -622,23 +654,35 @@ async function submitExpressOrder(e) {
     '💰 *الإجمالي الكلي:* ' + total + ' ' + encodeURIComponent(settings.currency);
 
   try {
-    const newOrderRef = await addDoc(collection(db, 'orders'), {
-      customer: name,
-      phone,
-      wilaya,
-      shippingType: shippingType === 'home' ? 'توصيل للمنزل' : 'توصيل للمكتب',
-      shippingCost,
-      address,
-      items: [itemObj],
-      subtotal,
-      total,
-      status: 'new',
-      createdAt: serverTimestamp(),
-      clientId: myClientId
-    });
+    let orderId;
+    // الطلب يمر دائمًا عبر الخادم (Worker) الذي يحسب السعر بنفسه من قاعدة البيانات، فلا يمكن تزوير السعر
+    if (settings.aiEndpoint) {
+      const verified = await createOrderViaWorker({
+        customer: name, phone, wilaya, shippingType, address,
+        items: [{ id: p.id, qty: 1, price: itemObj.price, size: itemObj.size, color: itemObj.color }],
+        subtotal, shippingCost, total, source: 'web'
+      });
+      orderId = verified.id;
+    } else {
+      const newOrderRef = await addDoc(collection(db, 'orders'), {
+        customer: name,
+        phone,
+        wilaya,
+        shippingType: shippingType === 'home' ? 'توصيل للمنزل' : 'توصيل للمكتب',
+        shippingCost,
+        address,
+        items: [itemObj],
+        subtotal,
+        total,
+        status: 'new',
+        createdAt: serverTimestamp(),
+        clientId: myClientId
+      });
+      orderId = newOrderRef.id;
+    }
 
     const myLocalOrders = JSON.parse(localStorage.getItem('my_local_orders') || '[]');
-    myLocalOrders.unshift({ id: newOrderRef.id, date: new Date().toLocaleString('ar'), items: [itemObj], subtotal, shippingCost, total, customer: name, phone, wilaya, address, shippingType: shippingType === 'home' ? 'توصيل للمنزل' : 'توصيل للمكتب', status: 'new' });
+    myLocalOrders.unshift({ id: orderId, date: new Date().toLocaleString('ar'), items: [itemObj], subtotal, shippingCost, total, customer: name, phone, wilaya, address, shippingType: shippingType === 'home' ? 'توصيل للمنزل' : 'توصيل للمكتب', status: 'new' });
     localStorage.setItem('my_local_orders', JSON.stringify(myLocalOrders));
 
     document.getElementById('exName').value = '';
@@ -747,10 +791,27 @@ function openFullVideo(src) {
 function closeInlineVideo() { const o = document.getElementById('inlineVideoOverlay'); if (o) o.remove(); }
 
 function changeMainImage(src, btn) {
-  const mainImg = document.getElementById('mainProductImg');
-  if (mainImg) mainImg.src = src;
+  const box = document.getElementById('modalDisplayBox');
+  if (box) {
+    box.innerHTML = '<img id="mainProductImg" src="' + src + '" style="width:100%; height:100%; object-fit:contain;">';
+  }
   document.querySelectorAll('.modal-thumb').forEach(t => t.style.borderColor = 'var(--border)');
+  document.querySelectorAll('.video-thumb').forEach(t => t.classList.remove('active'));
   if (btn) btn.style.borderColor = '#2563eb';
+}
+
+function showProductVideo(thumb) {
+  const box = document.getElementById('modalDisplayBox');
+  const v = currentVideoInfo;
+  if (!box || !v) return;
+  if (v.type === 'direct') {
+    box.innerHTML = '<video src="' + escapeHtml(v.url) + '" controls autoplay muted loop playsinline style="width:100%; height:100%; object-fit:contain; background:#000;"></video>';
+  } else {
+    box.innerHTML = '<iframe src="https://www.youtube.com/embed/' + escapeHtml(v.id) + '?autoplay=1&mute=1&loop=1&playlist=' + escapeHtml(v.id) + '&controls=1&rel=0&playsinline=1&modestbranding=1" style="width:100%; height:100%; border:none; background:#000;" allow="autoplay; encrypted-media; fullscreen" allowfullscreen></iframe>';
+  }
+  document.querySelectorAll('.modal-thumb').forEach(t => t.style.borderColor = 'var(--border)');
+  document.querySelectorAll('.video-thumb').forEach(t => t.classList.remove('active'));
+  if (thumb) thumb.classList.add('active');
 }
 
 function selectSize(size, btn) {
@@ -789,6 +850,7 @@ function closeProductModal() {
 function addToCartFromModal() {
   if (!currentProductId) return;
   const p = products.find(x => x.id === currentProductId);
+  if (!p || !isProductAvailable(p)) { showToast('هذا المنتج غير متوفر حالياً'); return; }
   if (p.sizes && p.sizes.trim() && !selectedSize) { showToast('يرجى اختيار المقاس المناسب أولاً'); return; }
   if (p.colors && p.colors.trim() && !selectedColor) { showToast('يرجى اختيار اللون أو الإصدار المناسب أولاً'); return; }
   const resolved = resolveVariantPricing(p, selectedColor);
@@ -802,7 +864,7 @@ function addToCart(id, size, color, price, img) {
   price = price !== undefined ? price : null;
   img = img || null;
   const p = products.find(x => x.id === id);
-  if (!p) return;
+  if (!p || !isProductAvailable(p)) { showToast('هذا المنتج غير متوفر حالياً'); return; }
   const finalPrice = price !== null ? price : Number(p.price);
   const finalImg = img ? img : (p.img ? p.img.split(',')[0].trim() : '');
   const itemKey = id + '_' + (size || '') + '_' + (color || '');
@@ -839,12 +901,14 @@ function renderCart() {
   const { subtotal } = calculateOrderTotals(cart, '', 'home');
   c.innerHTML = cart.map(i => {
     const attrStr = [];
+    const product = products.find(p => p.id === i.id);
+    const unavailable = !isProductAvailable(product);
     if (i.selectedSize) attrStr.push('المقاس: ' + escapeHtml(i.selectedSize));
     if (i.selectedColor) attrStr.push('النوع/اللون: ' + escapeHtml(i.selectedColor));
     return '<div class="cart-item">' +
       '<img src="' + escapeHtml(i.img || 'https://via.placeholder.com/100') + '">' +
       '<div class="cart-item-info">' +
-        '<div class="cart-item-title">' + escapeHtml(i.title) + '</div>' +
+        '<div class="cart-item-title">' + (unavailable ? '<span class="cart-unavailable">غير متوفر</span>' : '') + escapeHtml(i.title) + '</div>' +
         (attrStr.length > 0 ? '<div class="cart-item-attr">' + attrStr.join(' | ') + '</div>' : '') +
         '<div class="cart-item-price">' + Number(i.price).toLocaleString() + ' ' + escapeHtml(settings.currency) + '</div>' +
         '<div class="qty-controls"><button type="button" class="qty-btn" onclick="changeQty(\'' + escapeHtml(i.cartKey).replace(/'/g, "\\'") + '\',-1)">−</button><span>' + i.qty + '</span><button type="button" class="qty-btn" onclick="changeQty(\'' + escapeHtml(i.cartKey).replace(/'/g, "\\'") + '\',1)">+</button></div>' +
@@ -857,6 +921,11 @@ function renderCart() {
 }
 
 function showCheckout() {
+  const hasUnavailable = cart.some(i => !isProductAvailable(products.find(p => p.id === i.id)));
+  if (hasUnavailable) {
+    document.getElementById('cartItems').innerHTML = '<div class="empty">❌ بعض المنتجات في السلة غير متوفر حالياً.<br><button type="button" class="secondary-cart-btn" onclick="renderCart()" style="margin-top:10px;">العودة إلى السلة</button></div>';
+    return;
+  }
   const { subtotal } = calculateOrderTotals(cart, '', 'home');
   const wilayasOptions = Object.keys(wilayasShipping)
     .map(w => '<option value="' + escapeHtml(w) + '">' + escapeHtml(w) + '</option>')
@@ -887,11 +956,13 @@ function updateShippingCost(subtotal) {
 
 async function submitOrder(e) {
   e.preventDefault();
+  const hasUnavailable = cart.some(i => !isProductAvailable(products.find(p => p.id === i.id)));
+  if (hasUnavailable) { showToast('بعض المنتجات في السلة غير متوفر حالياً'); renderCart(); return; }
   const wilaya = document.getElementById('oWilaya').value;
   const phone = document.getElementById('oPhone').value.trim();
   const risk = evaluateOrderRisk({ phone, wilaya });
   if (!risk.validPhone) { showToast('رقم الهاتف يجب أن يبدأ بـ 05 أو 06 أو 07 (10 أرقام)'); return; }
-  if (risk.blocked) { cart = []; saveCart(); closeCart(); showToast('تم تسجيل طلبك ✓'); return; }
+  if (risk.blocked) { showToast('التوصيل غير متوفر حاليًا لهذه المنطقة'); return; }
 
   const btn = document.getElementById('orderBtn');
   btn.disabled = true;
@@ -913,23 +984,41 @@ async function submitOrder(e) {
 
   try {
     const orderItems = cart.map(i => ({ title: i.title, size: i.selectedSize || '', color: i.selectedColor || '', price: i.price, qty: i.qty }));
-    const newOrderRef = await addDoc(collection(db, 'orders'), {
-      customer: name,
-      phone,
-      wilaya,
-      shippingType: shippingType === 'home' ? 'توصيل للمنزل' : 'توصيل للمكتب',
-      shippingCost,
-      address,
-      items: orderItems,
-      subtotal,
-      total,
-      status: 'new',
-      createdAt: serverTimestamp(),
-      clientId: myClientId
-    });
+    let orderId;
+    let finalSubtotal = subtotal;
+    let finalShipping = shippingCost;
+    let finalTotal = total;
+    // الطلب يمر دائمًا عبر الخادم (Worker) الذي يحسب السعر بنفسه من قاعدة البيانات، فلا يمكن تزوير السعر
+    if (settings.aiEndpoint) {
+      const verified = await createOrderViaWorker({
+        customer: name, phone, wilaya, shippingType, address,
+        items: cart.map(i => ({ id: i.id, qty: i.qty, price: i.price, size: i.selectedSize || '', color: i.selectedColor || '' })),
+        subtotal, shippingCost, total, source: 'web'
+      });
+      orderId = verified.id;
+      finalSubtotal = verified.subtotal;
+      finalShipping = verified.shippingCost;
+      finalTotal = verified.total;
+    } else {
+      const newOrderRef = await addDoc(collection(db, 'orders'), {
+        customer: name,
+        phone,
+        wilaya,
+        shippingType: shippingType === 'home' ? 'توصيل للمنزل' : 'توصيل للمكتب',
+        shippingCost,
+        address,
+        items: orderItems,
+        subtotal,
+        total,
+        status: 'new',
+        createdAt: serverTimestamp(),
+        clientId: myClientId
+      });
+      orderId = newOrderRef.id;
+    }
 
     const myLocalOrders = JSON.parse(localStorage.getItem('my_local_orders') || '[]');
-    myLocalOrders.unshift({ id: newOrderRef.id, date: new Date().toLocaleString('ar'), items: orderItems, subtotal, shippingCost, total, customer: name, phone, wilaya, address, shippingType: shippingType === 'home' ? 'توصيل للمنزل' : 'توصيل للمكتب', status: 'new' });
+    myLocalOrders.unshift({ id: orderId, date: new Date().toLocaleString('ar'), items: orderItems, subtotal: finalSubtotal, shippingCost: finalShipping, total: finalTotal, customer: name, phone, wilaya, address, shippingType: shippingType === 'home' ? 'توصيل للمنزل' : 'توصيل للمكتب', status: 'new' });
     localStorage.setItem('my_local_orders', JSON.stringify(myLocalOrders));
 
     cart = [];
@@ -1049,15 +1138,48 @@ function listenMyChat() {
     const container = document.getElementById('clientChatMessages');
     if (docSnap.exists() && docSnap.data().messages) {
       const msgs = docSnap.data().messages;
+      markChatSeen(msgs.length);   // الزبون يرى المحادثة الآن: كل الرسائل صارت مقروءة
       if (msgs.length === 0) container.innerHTML = '<div class="empty">لا توجد رسائل بعد. اكتب استفسارك.</div>';
       else {
-        container.innerHTML = msgs.map(m => '<div class="chat-bubble ' + (m.sender === 'client' ? 'client' : 'admin') + '">' + escapeHtml(m.text) + '</div>').join('');
+        container.innerHTML = msgs.map(m => '<div class="chat-bubble ' + (m.sender === 'client' ? 'client' : 'admin') + (m.ai ? ' ai' : '') + '">' + escapeHtml(m.text) + (m.ai ? '<small class="ai-tag">🤖 مساعد آلي</small>' : '') + '</div>').join('');
         container.scrollTop = container.scrollHeight;
       }
     } else {
       container.innerHTML = '<div class="empty">مرحباً! كيف يمكننا مساعدتك؟</div>';
     }
   });
+}
+
+const AUTO_RESUME_MIN = 10;   // دقائق صمت المدير قبل أن يعود الروبوت
+
+// ===== تنبيه الزبون بالرسائل غير المقروءة =====
+// نحفظ في الهاتف عدد الرسائل التي رآها الزبون، وكل رد جديد بعده (من المدير أو الروبوت) يُعدّ غير مقروء.
+function markChatSeen(n) {
+  localStorage.setItem('chat_seen_count', String(n));
+  showChatUnread(0);
+}
+function showChatUnread(n) {
+  const b = document.getElementById('chatUnread');
+  if (!b) return;
+  if (n > 0) { b.textContent = n > 9 ? '9+' : n; b.style.display = 'block'; }
+  else b.style.display = 'none';
+}
+let unsubUnread = null;
+function watchChatUnread() {
+  if (PAGE === 'chat' || PAGE === 'admin' || !myClientId || isBlockedRegion) return;
+  let last = -1;
+  unsubUnread = onSnapshot(doc(db, 'chats', myClientId), (snap) => {
+    const msgs = (snap.exists() && snap.data().messages) || [];
+    let seen = Number(localStorage.getItem('chat_seen_count') || 0);
+    if (seen > msgs.length) { seen = msgs.length; localStorage.setItem('chat_seen_count', String(seen)); }
+    const unread = msgs.slice(seen).filter(m => m.sender !== 'client').length;
+    showChatUnread(unread);
+    if (last >= 0 && unread > last) {
+      showToast('💬 لديك رسالة جديدة في الدردشة');
+      try { if (navigator.vibrate) navigator.vibrate(200); } catch (e) {}
+    }
+    last = unread;
+  }, () => {});
 }
 
 async function sendClientMessage() {
@@ -1071,7 +1193,7 @@ async function sendClientMessage() {
     container.scrollTop = container.scrollHeight;
     return;
   }
-  if (!myClientId) myClientId = localStorage.getItem('chat_client_id') || ('client_' + Date.now());
+  ensureClientId();
   let name = localStorage.getItem('chat_client_name');
   if (!name) {
     name = document.getElementById('chatClientName').value.trim();
@@ -1083,18 +1205,143 @@ async function sendClientMessage() {
   const chatRef = doc(db, 'chats', myClientId);
   try {
     const docSnap = await getDocs(query(collection(db, 'chats'), where('__name__', '==', myClientId)));
-    let msgs = [];
-    let hasAdminReplied = false;
-    if (!docSnap.empty && docSnap.docs[0].data().messages) {
-      msgs = docSnap.docs[0].data().messages;
-      hasAdminReplied = msgs.some(m => m.sender === 'admin');
+    const msgs = (!docSnap.empty && docSnap.docs[0].data().messages) ? [...docSnap.docs[0].data().messages] : [];
+    const hasAdminReplied = msgs.some(m => m.sender === 'admin');
+    // إذا رد المدير ثم سكت أكثر من AUTO_RESUME_MIN دقيقة، يعود الذكاء الاصطناعي للرد تلقائيًا
+    const chatData = (!docSnap.empty && docSnap.docs[0].data()) || {};
+    if (chatData.humanTakeover === true) {
+      const t = chatData.takeoverAt;
+      const at = t && t.toMillis ? t.toMillis() : (t ? new Date(t).getTime() : 0);
+      if (!at || Date.now() - at > AUTO_RESUME_MIN * 60000) {
+        try { await updateDoc(chatRef, { humanTakeover: false, takeoverAt: null }); } catch (e) { console.error(e); }
+      }
     }
-    if (settings.autoReplyEnabled && settings.autoReplyText) msgs.push({ sender: 'admin', text: settings.autoReplyText, time: new Date() });
-    else if (msgs.length === 0) msgs.push({ sender: 'admin', text: 'السلام عليكم، أهلاً بك في متجرنا. كيف يمكننا خدمتك؟', time: new Date() });
-    else if (!hasAdminReplied) msgs.push({ sender: 'admin', text: 'سنرد عليك في أقرب وقت ممكن.', time: new Date() });
-    msgs.push({ sender: 'client', text: text, time: new Date() });
-    await setDoc(chatRef, { clientName: name, lastSender: 'client', seenByAdmin: false, messages: msgs }, { merge: true });
+    await setDoc(chatRef, { clientName: name }, { merge: true });
+    await updateDoc(chatRef, {
+      lastSender: 'client',
+      seenByAdmin: false,
+      messages: arrayUnion({ sender: 'client', text, time: new Date() })
+    });
+    msgs.push({ sender: 'client', text, time: new Date() });
+
+    const useAI = !!(settings.aiEnabled && settings.aiEndpoint);
+    if (useAI) {
+      await replyWithAI(myClientId, msgs);
+    } else if (settings.autoReplyEnabled && settings.autoReplyText) {
+      await updateDoc(chatRef, { messages: arrayUnion({ sender: 'admin', text: settings.autoReplyText, time: new Date() }), lastSender: 'admin' });
+    } else if (!hasAdminReplied) {
+      const fallback = msgs.length === 0 ? 'السلام عليكم، أهلاً بك في متجرنا. كيف يمكننا خدمتك؟' : 'سنرد عليك في أقرب وقت ممكن.';
+      await updateDoc(chatRef, { messages: arrayUnion({ sender: 'admin', text: fallback, time: new Date() }), lastSender: 'admin' });
+    }
   } catch (err) { alert('❌ ' + err.message); }
+}
+
+
+async function replyWithAI(clientId, msgs) {
+  const box = document.getElementById('clientChatMessages');
+  let typing = null;
+  try {
+    typing = document.createElement('div');
+    typing.className = 'chat-bubble admin'; typing.textContent = '🤖 جارٍ كتابة الرد...';
+    box.appendChild(typing); box.scrollTop = box.scrollHeight;
+  } catch (e) {}
+  let reply = '', handoff = false, ok = false, skipped = false;
+  try {
+    const lastClient = [...msgs].reverse().find(m => m.sender === 'client');
+    const message = String(lastClient && lastClient.text || '').trim();
+    if (!message) throw new Error('no message');
+    const history = msgs.slice(-8).map(m => ({ role: m.sender === 'client' ? 'user' : 'assistant', content: String(m.text || '') }));
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 30000);
+    const r = await fetch(chatEndpoint(settings.aiEndpoint), {
+      method: 'POST', signal: ctl.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: clientId, message: message, history: history })
+    });
+    clearTimeout(timer);
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.skipped) skipped = true;
+    else if (r.ok && j.reply) { reply = String(j.reply).trim(); handoff = !!j.handoff; ok = reply.length > 0; }
+  } catch (e) {}
+  if (typing && typing.parentNode) typing.parentNode.removeChild(typing);
+  if (skipped) return;
+  if (!ok) {
+    reply = settings.autoReplyText || 'شكرًا لرسالتك، سنرد عليك في أقرب وقت ممكن.';
+    handoff = true;
+    try {
+      await updateDoc(doc(db, 'chats', clientId), {
+        messages: arrayUnion({ sender: 'admin', text: reply, ai: false, time: new Date() }),
+        lastSender: 'admin',
+        needsHuman: true
+      });
+    } catch (e) { alert('❌ ' + e.message); }
+  }
+}
+
+function normEndpoint(u) {
+  u = String(u || '').trim().replace(/\s+/g, '');
+  if (/^http:\/\//i.test(u)) u = 'https://' + u.slice(7);
+  else if (u && !/^https?:\/\//i.test(u)) u = 'https://' + u;
+  return u;
+}
+
+function chatEndpoint(u) {
+  const base = normEndpoint(u).replace(/\/+$/, '');
+  return /\/chat$/i.test(base) ? base : base + '/chat';
+}
+
+function orderEndpoint(u) {
+  const base = normEndpoint(u).replace(/\/+$/, '').replace(/\/chat$/i, '');
+  return base + '/order';
+}
+
+async function createOrderViaWorker(payload) {
+  ensureClientId();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 30000);
+  try {
+    const r = await fetch(orderEndpoint(settings.aiEndpoint), {
+      method: 'POST', signal: ctl.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, clientId: myClientId })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.ok) throw new Error(j.error || ('فشل الطلب (' + r.status + ')'));
+    return j;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* اختبار المساعد من لوحة التحكم: يعرض سبب الفشل بالتحديد */
+async function testAI() {
+  const out = document.getElementById('aiTestResult');
+  const url = chatEndpoint(document.getElementById('sAiEndpoint').value || settings.aiEndpoint);
+  const show = (t) => { out.style.display = 'block'; out.textContent = t; return t; };
+  if (!url) return show('❌ اكتب رابط الوسيط أولًا ثم اضغط اختبار.');
+  show('⏳ جارٍ الاختبار...');
+  let r;
+  try {
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 30000);
+    r = await fetch(url, {
+      method: 'POST', signal: ctl.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: 'test', message: 'كم سعر التوصيل إلى باتنة؟' })
+    });
+    clearTimeout(timer);
+  } catch (e) {
+    return show('❌ تعذّر الوصول إلى الوسيط. تأكد من الرابط (يبدأ بـ https:// وينتهي بـ workers.dev أو /chat) ومن اتصال الإنترنت.');
+  }
+  const j = await r.json().catch(() => ({}));
+  if (r.ok && j.reply) return show('✅ يعمل! رد المساعد:\n' + j.reply + (j.handoff ? '\n(وسيحوّل هذا النوع من الأسئلة إليك)' : ''));
+  const why = {
+    400: 'بيانات الطلب غير صالحة. تأكد أن الكود المنشور هو worker.js الجديد.',
+    404: 'المسار غير موجود. الرابط يجب أن يشير إلى الـ Worker الجديد مع /chat في النهاية.',
+    413: 'الطلب كبير جداً.',
+    429: 'عدد كبير من الطلبات. انتظر دقيقة ثم أعد الاختبار.',
+    500: 'إعدادات الـ Worker غير مكتملة: راجع المتغيرات الخمسة في Cloudflare.',
+    502: 'تعذّر قراءة Firestore أو رفض مزوّد الذكاء الاصطناعي الطلب. راجع FIREBASE_* وAI_* في Cloudflare.'
+  };
+  return show('❌ فشل الاختبار (الرمز ' + r.status + ').\n' + (why[r.status] || 'خطأ غير متوقع.') + (j.error ? '\nتفصيل: ' + j.error : ''));
 }
 
 function closeClientChat() {
@@ -1111,7 +1358,8 @@ function renderAdminClientsList() {
     const badge = hasOrders
       ? '<span style="background:#dcfce7;color:#166534;padding:2px 6px;border-radius:10px;font-size:10px;font-weight:800;margin-right:4px">🔥 عميل جاد</span>'
       : '<span style="background:#f1f5f9;color:#475569;padding:2px 6px;border-radius:10px;font-size:10px;font-weight:800;margin-right:4px">💬 استفسار</span>';
-    return '<div style="display:flex; justify-content:space-between; align-items:center; background:#f8fafc; padding:12px; border:1px solid #e2e8f0; border-radius:12px;"><div><strong style="font-size:13px; color:#0f172a; display:block; margin-bottom:4px;">' + escapeHtml(chat.clientName || 'عميل') + '</strong>' + badge + '</div><button type="button" class="btn btn-primary btn-sm" onclick="openAdminChat(\'' + escapeHtml(id).replace(/'/g, "\\'") + '\')">فتح الدردشة</button></div>';
+    const human = chat.needsHuman ? '<span style="background:#fee2e2;color:#991b1b;padding:2px 6px;border-radius:10px;font-size:10px;font-weight:800;margin-right:4px">🙋 يحتاج ردّك</span>' : '';
+    return '<div style="display:flex; justify-content:space-between; align-items:center; background:#f8fafc; padding:12px; border:1px solid #e2e8f0; border-radius:12px;"><div><strong style="font-size:13px; color:#0f172a; display:block; margin-bottom:4px;">' + escapeHtml(chat.clientName || 'عميل') + '</strong>' + badge + human + '</div><button type="button" class="btn btn-primary btn-sm" onclick="openAdminChat(\'' + escapeHtml(id).replace(/'/g, "\\'") + '\')">فتح الدردشة</button></div>';
   }).join('');
 }
 
@@ -1125,7 +1373,7 @@ function openAdminChat(id) {
   stopTitleFlash();
   if (chat && chat.messages) {
     container.innerHTML = chat.messages.map((m, index) =>
-      '<div class="chat-bubble ' + (m.sender === 'client' ? 'client' : 'admin') + '"><span>' + escapeHtml(m.text) + '</span>' +
+      '<div class="chat-bubble ' + (m.sender === 'client' ? 'client' : 'admin') + '"><span>' + (m.ai ? '🤖 ' : '') + escapeHtml(m.text) + '</span>' +
       (m.sender === 'client' ? '<button type="button" onclick="deleteSingleMessage(\'' + escapeHtml(id).replace(/'/g, "\\'") + '\', ' + index + ')" style="background:none; border:none; color:#ef4444; cursor:pointer; font-size:13px; margin-right:auto; opacity:0.8;">🗑</button>' : '') +
       '</div>'
     ).join('');
@@ -1169,9 +1417,31 @@ async function sendQuickReply(text) {
 async function pushAdminChatMessage(chatId, text, sender) {
   const chatRef = doc(db, 'chats', chatId);
   try {
-    const msgs = [...((allChats[chatId] && allChats[chatId].messages) || [])];
-    msgs.push({ sender, text, time: new Date() });
-    await setDoc(chatRef, { lastSender: sender, seenByAdmin: true, messages: msgs }, { merge: true });
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(chatRef);
+      const msgs = snap.exists() ? [...(snap.data().messages || [])] : [];
+      msgs.push({ sender, text, time: new Date() });
+      tx.set(chatRef, {
+        messages: msgs,
+        lastSender: sender,
+        seenByAdmin: true,
+        needsHuman: false,
+        humanTakeover: true,
+        takeoverAt: serverTimestamp()
+      }, { merge: true });
+    });
+  } catch (err) { alert('❌ ' + err.message); }
+}
+
+async function resumeBot() {
+  if (!activeAdminChatId) return;
+  try {
+    await updateDoc(doc(db, 'chats', activeAdminChatId), {
+      humanTakeover: false,
+      takeoverAt: null,
+      needsHuman: false
+    });
+    showToast('تمت استعادة الروبوت ✓');
   } catch (err) { alert('❌ ' + err.message); }
 }
 
@@ -1192,14 +1462,22 @@ async function doLogin() {
   if (email.indexOf('@') === -1) { document.getElementById('loginError').textContent = '❌ أدخل بريدك الإلكتروني'; return; }
   if (!password) { document.getElementById('loginError').textContent = '❌ أدخل كلمة المرور'; return; }
   try {
-    const userCred = await signInWithEmailAndPassword(auth, email, password);
+    // المدير يدخل بنسخة Firebase منفصلة، فلا تُمسّ هوية الزبون في هذا الهاتف أبدًا
+    if (!adminAuth) {
+      const adminApp = initializeApp(STORE_CONFIG.firebase, 'admin');
+      adminAuth = getAuth(adminApp);
+      adminDb = getFirestore(adminApp);
+    }
+    const userCred = await signInWithEmailAndPassword(adminAuth, email, password);
     if (userCred.user.email !== STORE_CONFIG.adminEmail) {
-      await signOut(auth);
-      await signInAnonymously(auth);
+      await signOut(adminAuth);
       document.getElementById('loginError').textContent = '❌ هذا الحساب ليس مديراً';
       return;
     }
     isLoggedIn = true;
+    localStorage.setItem('makam_owner', '1');   // هذا هاتف المدير: لا يُحظر أبدًا
+    localStorage.removeItem('makam_region_flag');
+    db = adminDb;   // أوامر لوحة التحكم تُرسل بصلاحيات المدير
     document.getElementById('loginScreen').classList.remove('show');
     startAdminListeners();
     openAdmin();
@@ -1216,7 +1494,8 @@ async function closeAdmin() {
   isLoggedIn = false;
   activeAdminChatId = null;
   stopAdminListeners();
-  try { await signOut(auth); await signInAnonymously(auth); } catch (e) {}
+  try { if (adminAuth) await signOut(adminAuth); } catch (e) {}
+  db = customerDb;
   goHome();
 }
 
@@ -1243,7 +1522,7 @@ function renderProductList() {
     const safeId = escapeHtml(p.id).replace(/'/g, "\\'");
     return '<div class="product-item">' +
       '<img src="' + firstImg + '" onerror="this.src=\'https://via.placeholder.com/100\'">' +
-      '<div class="product-item-info"><div class="product-item-title">' + escapeHtml(p.title) + '</div><div class="product-item-meta">' + escapeHtml(p.category || '') + ' ' + (p.video ? '• 🎬 فيديو' : '') + '</div><div class="product-item-price">' + Number(p.price).toLocaleString() + ' ' + escapeHtml(settings.currency) + '</div></div>' +
+      '<div class="product-item-info"><div class="product-item-title">' + escapeHtml(p.title) + '</div><div class="product-item-meta">' + escapeHtml(p.category || '') + ' ' + (p.video ? '• 🎬 فيديو' : '') + ' • ' + (isProductAvailable(p) ? '✅ متوفر' : '❌ غير متوفر') + '</div><div class="product-item-price">' + Number(p.price).toLocaleString() + ' ' + escapeHtml(settings.currency) + '</div></div>' +
       '<div class="product-item-actions" style="flex-direction:row;flex-wrap:wrap;justify-content:flex-end;">' +
         '<button type="button" class="btn btn-sm" style="background:#eff6ff;color:#2563eb;" onclick="copyProductLink(\'' + safeId + '\')" title="نسخ رابط المنتج المباشر">🔗</button>' +
         '<button type="button" class="btn btn-warning btn-sm" onclick="editProduct(\'' + safeId + '\')">✏️</button>' +
@@ -1263,6 +1542,7 @@ async function saveProduct(e) {
     price: parseFloat(document.getElementById('pPrice').value),
     oldPrice: document.getElementById('pOldPrice').value ? parseFloat(document.getElementById('pOldPrice').value) : null,
     category: document.getElementById('pCategory').value,
+    available: document.getElementById('pAvailable').checked,
     sizes: document.getElementById('pSizes').value.trim(),
     colors: document.getElementById('pColors').value.trim(),
     img: document.getElementById('pImg').value.trim(),
@@ -1287,6 +1567,7 @@ function editProduct(id) {
   document.getElementById('pPrice').value = p.price;
   document.getElementById('pOldPrice').value = p.oldPrice || '';
   document.getElementById('pCategory').value = p.category;
+  document.getElementById('pAvailable').checked = isProductAvailable(p);
   document.getElementById('pSizes').value = p.sizes || '';
   document.getElementById('pColors').value = p.colors || '';
   document.getElementById('pImg').value = p.img || '';
@@ -1309,6 +1590,7 @@ function resetForm() {
   document.getElementById('pTitle').value = '';
   document.getElementById('pPrice').value = '';
   document.getElementById('pOldPrice').value = '';
+  document.getElementById('pAvailable').checked = true;
   document.getElementById('pSizes').value = '';
   document.getElementById('pColors').value = '';
   document.getElementById('pImg').value = '';
@@ -1421,7 +1703,14 @@ async function saveSettings() {
 }
 
 async function saveAutoReply() {
-  const data = { autoReplyEnabled: document.getElementById('sAutoReplyEnabled').checked, autoReplyText: document.getElementById('sAutoReplyText').value.trim() };
+  const data = {
+    autoReplyEnabled: document.getElementById('sAutoReplyEnabled').checked,
+    autoReplyText: document.getElementById('sAutoReplyText').value.trim(),
+    aiEnabled: document.getElementById('sAiEnabled').checked,
+    aiEndpoint: document.getElementById('sAiEndpoint').value.trim(),
+    aiToken: document.getElementById('sAiToken').value.trim(),
+    aiNotes: document.getElementById('sAiNotes').value.trim()
+  };
   try {
     if (settings._docId) await updateDoc(doc(db, 'settings', settings._docId), data);
     else { const ref = await addDoc(collection(db, 'settings'), data); settings._docId = ref.id; }
@@ -1502,9 +1791,9 @@ Object.assign(window, {
   toggleTheme, addToCart, quickAddCard, removeFromCart, changeQty, openCart, closeCart, renderCart, showCheckout, submitOrder,
   submitExpressOrder, updateExpressShipping, copyProductLink, copyCurrentProductLink,
   showHome, showContact, filterProducts, filterCategory, openProductModal, closeProductModal, addToCartFromModal,
-  selectSize, selectColorOption, changeMainImage, setPresetSizes, openFullVideo, closeInlineVideo, toggleProductVideo,
+  selectSize, selectColorOption, changeMainImage, showProductVideo, setPresetSizes, openFullVideo, closeInlineVideo, toggleProductVideo,
   openMyOrders, closeMyOrders, openClientChat, closeClientChat, sendClientMessage, openAdminChat, sendAdminMessage,
-  deleteSingleMessage, clearChat, saveAutoReply, sendQuickReply,
+  deleteSingleMessage, clearChat, resumeBot, saveAutoReply, sendQuickReply, testAI,
   tryOpenAdmin, doLogin, cancelLogin, openAdmin, closeAdmin, showAdminTab,
   saveProduct, editProduct, deleteProduct, resetForm, renderProductList,
   previewImage, saveSettings, addCategory, deleteCategory,
@@ -1538,15 +1827,35 @@ async function runPage() {
   }
 }
 
+// زوار الولايات الممنوعة يرون المتجر كأنه في صيانة مؤقتة: لا منتجات ولا دردشة ولا طلبات.
+// المدير يستطيع الدخول بالضغط 5 مرات على اسم المتجر في هذه الشاشة.
+function showMaintenance() {
+  const name = escapeHtml(settings.storeName || STORE_CONFIG.defaultStoreName || 'MAKAM');
+  document.title = name;
+  document.body.innerHTML =
+    '<div style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:30px;font-family:inherit;background:var(--bg,#f1f5f9);color:var(--text,#0f172a);">' +
+      '<div id="mtName" style="font-size:30px;font-weight:900;margin-bottom:22px;user-select:none;">🛍️ ' + name + '</div>' +
+      '<div style="font-size:64px;margin-bottom:14px;">🛠️</div>' +
+      '<div style="font-size:21px;font-weight:800;margin-bottom:10px;">المتجر في صيانة</div>' +
+      '<div style="font-size:15px;opacity:.75;line-height:1.8;">نقوم ببعض التحسينات حاليًا.<br>عد لاحقًا، شكرًا لتفهّمك.</div>' +
+    '</div>';
+  let taps = 0, t = null;
+  document.getElementById('mtName').addEventListener('click', () => {
+    taps++; clearTimeout(t); t = setTimeout(() => { taps = 0; }, 2000);
+    if (taps >= 5) location.href = 'admin.html';
+  });
+}
+
 async function init() {
   initTheme();
   updateCartCount();
-  await checkVisitorRegion();
   await startAnonymousAuth();
   await loadSettings();
+  await checkVisitorRegion();   // بعد تحميل الإعدادات، لنعرف الولايات الممنوعة
+  if (isBlockedRegion && PAGE !== 'admin') { showMaintenance(); return; }
   listenProducts();
   updateClientOrdersCount();
-  if (PAGE === 'home') startSocialProof();
+  watchChatUnread();
   await runPage();
 }
 

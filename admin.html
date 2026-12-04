@@ -67,7 +67,10 @@
         <div id="adminChatArea" style="display:none; margin-bottom:12px;">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
              <h3 id="currentChatName" style="font-size:14px; color:#2563eb; font-weight:800;"></h3>
-             <button type="button" class="btn btn-danger btn-sm" onclick="clearChat()">🗑 مسح</button>
+             <div style="display:flex; gap:6px;">
+               <button type="button" class="btn btn-success btn-sm" onclick="resumeBot()">🤖 استعادة الروبوت</button>
+               <button type="button" class="btn btn-danger btn-sm" onclick="clearChat()">🗑 مسح</button>
+             </div>
           </div>
           <div class="chat-container">
             <div class="chat-messages" id="adminChatMessages"></div>
@@ -101,6 +104,13 @@
           </div>
           
           <div class="form-group"><label>الفئة *</label><select id="pCategory" required></select></div>
+
+          <div class="form-group">
+            <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+              <input type="checkbox" id="pAvailable" checked style="width:18px; height:18px;">
+              <span>✅ متوفر للبيع (أزل العلامة لعرض «غير متوفر» في المتجر)</span>
+            </label>
+          </div>
           
           <div class="form-group" style="background:#eff6ff; padding:12px; border-radius:12px; border:1px solid #bfdbfe;">
             <label style="color:#1e40af;">📏 المقاسات / السعات المتوفرة (افصل بفاصلة ,)</label>
@@ -158,6 +168,18 @@
           <label>نص الرد التلقائي</label>
           <textarea id="sAutoReplyText" rows="2" placeholder="أعتذر منك، المدير مشغول حالياً..."></textarea>
         </div>
+        <hr style="border:0;border-top:1px dashed #fde68a;margin:14px 0;">
+        <div class="form-group">
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+            <input type="checkbox" id="sAiEnabled" style="width:18px; height:18px;">
+            <span style="color:#92400e; font-weight:800; font-size:13px;">🧠 المساعد الذكي: يرد على الزبائن من منتجاتك وأسعارك دون تدخل منك</span>
+          </label>
+        </div>
+        <div class="form-group"><label>رابط الوسيط (Cloudflare Worker)</label><input type="url" id="sAiEndpoint" placeholder="https://makam-ai.xxxx.workers.dev" dir="ltr"></div>
+        <div class="form-group"><label>كلمة السر (TOKEN) إن وضعتها في الوسيط</label><input type="text" id="sAiToken" dir="ltr"></div>
+        <div class="form-group"><label>ملاحظات يعرفها المساعد (مواعيد، استرجاع، مدة التوصيل، عروض...)</label><textarea id="sAiNotes" rows="14" maxlength="9000" style="min-height:260px;" placeholder="مثال: التوصيل خلال 2 إلى 5 أيام. لا نقبل الاسترجاع بعد 3 أيام. نرد على واتساب من 9 صباحًا إلى 9 مساءً."></textarea></div>
+        <button type="button" class="btn btn-primary" onclick="testAI()" style="background:#0f766e;margin-bottom:8px;">🧪 اختبار المساعد الآن</button>
+        <div id="aiTestResult" style="display:none;white-space:pre-wrap;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:10px;padding:10px;font-size:12px;font-weight:700;margin-bottom:10px;line-height:1.7;"></div>
         <button type="button" class="btn btn-primary" onclick="saveAutoReply()" style="background:#d97706;">💾 حفظ الرد التلقائي</button>
       </div>
 
